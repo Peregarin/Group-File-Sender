@@ -3,8 +3,11 @@
 Бот работает через Long Polling: слушает чат SOURCE_CHAT_ID, находит в
 сообщении вложение-файл с расширением .txt (без учёта регистра) и отправляет
 его в DEST_CHAT_ID с подписью: имя файла, название чата-источника
-(SOURCE_CHAT_NAME, по умолчанию GRADE_DRAWINGS) и текст сообщения (если он
-есть).
+(SOURCE_CHAT_NAME, по умолчанию GRADE_DRAWINGS), фиксированное имя отправителя
+(CAPTION_SENDER_NAME, по умолчанию «Евгений Скрипник Геодезист»), дата и время
+исходного сообщения (в часовом поясе CAPTION_UTC_OFFSET_HOURS, по умолчанию
+UTC+3) и текст сообщения (если он есть). Реальный отправитель сообщения в
+подписи не используется.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +49,10 @@ logger = logging.getLogger("txt_forwarder")
 DEFAULT_SOURCE_CHAT_ID = -76935771164039
 DEFAULT_DEST_CHAT_ID = -73576057572743
 DEFAULT_SOURCE_CHAT_NAME = "GRADE_DRAWINGS"
+DEFAULT_CAPTION_SENDER_NAME = "Евгений Скрипник Геодезист"
+DEFAULT_CAPTION_UTC_OFFSET_HOURS = 3.0
+MIN_CAPTION_UTC_OFFSET_HOURS = -12.0
+MAX_CAPTION_UTC_OFFSET_HOURS = 14.0
 DEFAULT_MAX_FILE_MB = 20.0
 # Верхняя граница предохранителя (совпадает с серверным лимитом MAX для file).
 MAX_FILE_MB_LIMIT = 4096.0
@@ -56,6 +64,8 @@ TOKEN_ENV_VARS = ("MAX_BOT_TOKEN", "MAX_TOKEN", "BOT_TOKEN", "TOKEN")
 MAX_TEXT_LEN = 4000
 MAX_FILENAME_LEN = 200
 MAX_SOURCE_CHAT_NAME_LEN = 100
+MAX_CAPTION_SENDER_NAME_LEN = 100
+CAPTION_DATETIME_FORMAT = "%d.%m.%Y %H:%M"
 # Не более 2 сообщений в секунду в один чат.
 MIN_SEND_INTERVAL = 0.5
 # Сколько последних mid помнить для дедупликации.
@@ -94,6 +104,8 @@ class Config:
     dest_chat_id: int
     max_file_bytes: int
     source_chat_name: str = DEFAULT_SOURCE_CHAT_NAME
+    caption_sender_name: str = DEFAULT_CAPTION_SENDER_NAME
+    caption_utc_offset_hours: float = DEFAULT_CAPTION_UTC_OFFSET_HOURS
 
     @property
     def max_file_mb(self) -> float:
@@ -129,7 +141,17 @@ class Config:
             source_chat_id=source_chat_id,
             dest_chat_id=dest_chat_id,
             max_file_bytes=max_file_bytes,
-            source_chat_name=_read_source_chat_name(),
+            source_chat_name=_read_display_name_env(
+                "SOURCE_CHAT_NAME",
+                DEFAULT_SOURCE_CHAT_NAME,
+                MAX_SOURCE_CHAT_NAME_LEN,
+            ),
+            caption_sender_name=_read_display_name_env(
+                "CAPTION_SENDER_NAME",
+                DEFAULT_CAPTION_SENDER_NAME,
+                MAX_CAPTION_SENDER_NAME_LEN,
+            ),
+            caption_utc_offset_hours=_read_utc_offset_hours(),
         )
 
 
@@ -145,19 +167,46 @@ def _read_token() -> str:
     )
 
 
-def _read_source_chat_name() -> str:
-    """Название чата-источника для подписи (env SOURCE_CHAT_NAME).
+def _read_display_name_env(
+    env_name: str, default: str, max_len: int
+) -> str:
+    """Строка для подписи из env (SOURCE_CHAT_NAME / CAPTION_SENDER_NAME).
 
-    Пустое/пробельное значение заменяется на DEFAULT_SOURCE_CHAT_NAME;
-    переводы строк и лишние пробелы схлопываются, длина ограничена.
+    Пустое/пробельное значение заменяется на default; переводы строк и
+    лишние пробелы схлопываются, длина ограничивается max_len символами.
     """
-    raw = os.getenv("SOURCE_CHAT_NAME")
+    raw = os.getenv(env_name)
     name = " ".join(raw.split()) if raw else ""
     if not name:
-        return DEFAULT_SOURCE_CHAT_NAME
-    if len(name) > MAX_SOURCE_CHAT_NAME_LEN:
-        name = name[: MAX_SOURCE_CHAT_NAME_LEN - 1].rstrip() + "…"
+        return default
+    if len(name) > max_len:
+        name = name[: max_len - 1].rstrip() + "…"
     return name
+
+
+def _read_utc_offset_hours() -> float:
+    """Смещение часового пояса подписи (env CAPTION_UTC_OFFSET_HOURS)."""
+    raw = os.getenv("CAPTION_UTC_OFFSET_HOURS")
+    if raw is None or not raw.strip():
+        return DEFAULT_CAPTION_UTC_OFFSET_HOURS
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        raise ConfigError(
+            "Переменная окружения CAPTION_UTC_OFFSET_HOURS должна быть "
+            f"числом, получено: {raw!r}"
+        ) from None
+    if (
+        not math.isfinite(value)
+        or value < MIN_CAPTION_UTC_OFFSET_HOURS
+        or value > MAX_CAPTION_UTC_OFFSET_HOURS
+    ):
+        raise ConfigError(
+            "Переменная окружения CAPTION_UTC_OFFSET_HOURS должна быть "
+            f"числом в диапазоне от {MIN_CAPTION_UTC_OFFSET_HOURS:g} до "
+            f"{MAX_CAPTION_UTC_OFFSET_HOURS:g}, получено: {raw!r}"
+        )
+    return value
 
 
 def _read_int_env(name: str, default: int) -> int:
@@ -265,15 +314,71 @@ def truncate_text(text: str, limit: int) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
-def build_caption(
-    filename: str, source_chat_name: str, text: str | None
-) -> str:
-    """Подпись к файлу: имя файла, название чата-источника и текст сообщения.
+def _format_utc_offset(utc_offset_hours: float) -> str:
+    """Человекочитаемое смещение: 3 -> «UTC+3», 5.5 -> «UTC+5:30»."""
+    sign = "+" if utc_offset_hours >= 0 else "-"
+    abs_hours = abs(utc_offset_hours)
+    whole_hours = int(abs_hours)
+    minutes = int(round((abs_hours - whole_hours) * 60))
+    if minutes == 60:
+        whole_hours += 1
+        minutes = 0
+    if minutes:
+        return f"UTC{sign}{whole_hours}:{minutes:02d}"
+    return f"UTC{sign}{whole_hours}"
 
-    Имя отправителя в подпись не попадает. Итоговая длина всегда
+
+def format_message_timestamp(
+    timestamp: Any, utc_offset_hours: float
+) -> str:
+    """Форматирует timestamp сообщения MAX (эпоха в мс) в «ДД.ММ.ГГГГ ЧЧ:ММ».
+
+    Часовой пояс задаётся только смещением utc_offset_hours и не зависит от
+    локального TZ машины. Если timestamp отсутствует или некорректен —
+    возвращается текущее время в этом часовом поясе (с предупреждением в лог).
+    """
+    tz = timezone(timedelta(hours=utc_offset_hours))
+    try:
+        if isinstance(timestamp, bool) or not isinstance(
+            timestamp, (int, float)
+        ):
+            raise TypeError(f"ожидается число миллисекунд, получено {timestamp!r}")
+        seconds = float(timestamp) / 1000.0
+        if not math.isfinite(seconds):
+            raise ValueError(f"некорректная метка времени {timestamp!r}")
+        moment = datetime.fromtimestamp(seconds, tz=tz)
+        return moment.strftime(CAPTION_DATETIME_FORMAT)
+    except (TypeError, ValueError, OverflowError, OSError) as exc:
+        now = datetime.now(tz=tz)
+        logger.warning(
+            "Некорректный timestamp сообщения (%r): %s — использую текущее "
+            "время %s",
+            timestamp,
+            exc,
+            now.strftime(CAPTION_DATETIME_FORMAT),
+        )
+        return now.strftime(CAPTION_DATETIME_FORMAT)
+
+
+def build_caption(
+    filename: str,
+    source_chat_name: str,
+    caption_sender_name: str,
+    message_time: str,
+    text: str | None,
+) -> str:
+    """Подпись к файлу: имя, чат-источник, отправитель, время и текст.
+
+    Отправитель в подписи всегда фиксированный (CAPTION_SENDER_NAME),
+    реальный sender сообщения не используется. Итоговая длина всегда
     <= MAX_TEXT_LEN (4000) символов.
     """
-    header = f"📄 Файл: {filename}\n📂 Из: {source_chat_name}"
+    header = (
+        f"📄 Файл: {filename}\n"
+        f"📂 Из: {source_chat_name}\n"
+        f"👤 От: {caption_sender_name}\n"
+        f"🕒 {message_time}"
+    )
     header = truncate_text(header, MAX_TEXT_LEN)
     body_text = (text or "").strip()
     if not body_text:
@@ -667,8 +772,16 @@ def register_handlers(
             )
             return
 
+        message_time = format_message_timestamp(
+            getattr(message, "timestamp", None),
+            config.caption_utc_offset_hours,
+        )
         caption = build_caption(
-            safe_filename, config.source_chat_name, body.text
+            safe_filename,
+            config.source_chat_name,
+            config.caption_sender_name,
+            message_time,
+            body.text,
         )
 
         logger.info(
@@ -720,10 +833,13 @@ async def run_bot(config: Config) -> int:
             getattr(me, "user_id", None),
         )
         logger.info(
-            "Чат-источник: %s (%s) | чат-назначение: %s | лимит файла: %g МБ",
+            "Чат-источник: %s (%s) | чат-назначение: %s | подпись: от %s, "
+            "%s | лимит файла: %g МБ",
             config.source_chat_id,
             config.source_chat_name,
             config.dest_chat_id,
+            config.caption_sender_name,
+            _format_utc_offset(config.caption_utc_offset_hours),
             config.max_file_mb,
         )
         logger.info(
