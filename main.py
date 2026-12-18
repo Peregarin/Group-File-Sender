@@ -2,8 +2,9 @@
 
 Бот работает через Long Polling: слушает чат SOURCE_CHAT_ID, находит в
 сообщении вложение-файл с расширением .txt (без учёта регистра) и отправляет
-его в DEST_CHAT_ID с подписью: имя файла, имя отправителя и текст сообщения
-(если он есть).
+его в DEST_CHAT_ID с подписью: имя файла, название чата-источника
+(SOURCE_CHAT_NAME, по умолчанию GRADE_DRAWINGS) и текст сообщения (если он
+есть).
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ logger = logging.getLogger("txt_forwarder")
 # Значения по умолчанию (как в исходном main.py).
 DEFAULT_SOURCE_CHAT_ID = -76935771164039
 DEFAULT_DEST_CHAT_ID = -73576057572743
+DEFAULT_SOURCE_CHAT_NAME = "GRADE_DRAWINGS"
 DEFAULT_MAX_FILE_MB = 20.0
 # Верхняя граница предохранителя (совпадает с серверным лимитом MAX для file).
 MAX_FILE_MB_LIMIT = 4096.0
@@ -53,7 +55,7 @@ TOKEN_ENV_VARS = ("MAX_BOT_TOKEN", "MAX_TOKEN", "BOT_TOKEN", "TOKEN")
 # Лимиты MAX.
 MAX_TEXT_LEN = 4000
 MAX_FILENAME_LEN = 200
-MAX_SENDER_NAME_LEN = 100
+MAX_SOURCE_CHAT_NAME_LEN = 100
 # Не более 2 сообщений в секунду в один чат.
 MIN_SEND_INTERVAL = 0.5
 # Сколько последних mid помнить для дедупликации.
@@ -91,6 +93,7 @@ class Config:
     source_chat_id: int
     dest_chat_id: int
     max_file_bytes: int
+    source_chat_name: str = DEFAULT_SOURCE_CHAT_NAME
 
     @property
     def max_file_mb(self) -> float:
@@ -126,6 +129,7 @@ class Config:
             source_chat_id=source_chat_id,
             dest_chat_id=dest_chat_id,
             max_file_bytes=max_file_bytes,
+            source_chat_name=_read_source_chat_name(),
         )
 
 
@@ -139,6 +143,21 @@ def _read_token() -> str:
         "Не задан токен бота. Укажите переменную окружения MAX_BOT_TOKEN "
         "(также поддерживаются MAX_TOKEN, BOT_TOKEN, TOKEN)."
     )
+
+
+def _read_source_chat_name() -> str:
+    """Название чата-источника для подписи (env SOURCE_CHAT_NAME).
+
+    Пустое/пробельное значение заменяется на DEFAULT_SOURCE_CHAT_NAME;
+    переводы строк и лишние пробелы схлопываются, длина ограничена.
+    """
+    raw = os.getenv("SOURCE_CHAT_NAME")
+    name = " ".join(raw.split()) if raw else ""
+    if not name:
+        return DEFAULT_SOURCE_CHAT_NAME
+    if len(name) > MAX_SOURCE_CHAT_NAME_LEN:
+        name = name[: MAX_SOURCE_CHAT_NAME_LEN - 1].rstrip() + "…"
+    return name
 
 
 def _read_int_env(name: str, default: int) -> int:
@@ -235,44 +254,6 @@ def sanitize_filename(
     return f"{stem}{ext}"
 
 
-def sender_display_name(sender: Any) -> str:
-    """Человекочитаемое имя отправителя для подписи."""
-    if sender is None:
-        return "Неизвестный отправитель"
-
-    parts = [
-        part.strip()
-        for part in (
-            getattr(sender, "first_name", None),
-            getattr(sender, "last_name", None),
-        )
-        if isinstance(part, str) and part.strip()
-    ]
-    full_name = " ".join(parts)
-    username = getattr(sender, "username", None)
-    username = username.strip().lstrip("@") if isinstance(username, str) else ""
-
-    if full_name and username:
-        name = f"{full_name} (@{username})"
-    elif full_name:
-        name = full_name
-    elif username:
-        name = f"@{username}"
-    else:
-        user_id = getattr(sender, "user_id", None)
-        name = (
-            f"Пользователь {user_id}"
-            if user_id is not None
-            else "Неизвестный отправитель"
-        )
-
-    # Схлопываем переводы строк и повторяющиеся пробелы.
-    name = " ".join(name.split())
-    if len(name) > MAX_SENDER_NAME_LEN:
-        name = name[: MAX_SENDER_NAME_LEN - 1].rstrip() + "…"
-    return name or "Неизвестный отправитель"
-
-
 def truncate_text(text: str, limit: int) -> str:
     """Обрезает текст до limit символов, добавляя многоточие при обрезке."""
     if limit <= 0:
@@ -284,12 +265,15 @@ def truncate_text(text: str, limit: int) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
-def build_caption(filename: str, sender_name: str, text: str | None) -> str:
-    """Подпись к файлу: имя файла, отправитель и текст сообщения.
+def build_caption(
+    filename: str, source_chat_name: str, text: str | None
+) -> str:
+    """Подпись к файлу: имя файла, название чата-источника и текст сообщения.
 
-    Итоговая длина всегда <= MAX_TEXT_LEN (4000) символов.
+    Имя отправителя в подпись не попадает. Итоговая длина всегда
+    <= MAX_TEXT_LEN (4000) символов.
     """
-    header = f"📄 Файл: {filename}\n👤 От: {sender_name}"
+    header = f"📄 Файл: {filename}\n📂 Из: {source_chat_name}"
     header = truncate_text(header, MAX_TEXT_LEN)
     body_text = (text or "").strip()
     if not body_text:
@@ -683,8 +667,9 @@ def register_handlers(
             )
             return
 
-        sender_name = sender_display_name(sender)
-        caption = build_caption(safe_filename, sender_name, body.text)
+        caption = build_caption(
+            safe_filename, config.source_chat_name, body.text
+        )
 
         logger.info(
             "Пересылаю файл %r (mid=%s, size=%s) из чата %s в чат %s",
@@ -735,8 +720,9 @@ async def run_bot(config: Config) -> int:
             getattr(me, "user_id", None),
         )
         logger.info(
-            "Чат-источник: %s | чат-назначение: %s | лимит файла: %g МБ",
+            "Чат-источник: %s (%s) | чат-назначение: %s | лимит файла: %g МБ",
             config.source_chat_id,
+            config.source_chat_name,
             config.dest_chat_id,
             config.max_file_mb,
         )
